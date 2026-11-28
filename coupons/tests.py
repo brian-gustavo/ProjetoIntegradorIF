@@ -4,15 +4,16 @@ from django.contrib.auth.models import User
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
+from types import SimpleNamespace
 
+from .forms import CouponForm
+from .models import Coupon, CouponRedemption, SavedCoupon
+from .services import _distribuir, blocking_reason, build_quote, coupon_status, normalize_code, parse_choice, redeem_code
 from catalog.models import Category, Product, ProductVariant
-from orders.models import Cart, CartItem, Commission, Order
+from orders.models import Cart, CartItem, Commission, Order, PlatformConfig
 from orders.views import _finalize_delivery
 from rewards.models import CoinTransaction
 from rewards.services import balance
-from .forms import CouponForm
-from .models import Coupon, CouponRedemption
-from .services import build_quote, redeem_code
 
 class CouponTestCase(TestCase):
     def setUp(self):
@@ -294,3 +295,186 @@ class ManagementTests(CouponTestCase):
         self.assertNotContains(resposta, 'LOJA10')
         self.assertEqual(self.client.get(reverse('admin_dashboard')).status_code, 200)
         self.assertEqual(self.client.get(reverse('admin_dashboard_pdf')).status_code, 200)
+
+    def test_toggle_coupon(self):
+        cupom = self.coupon('LOJA10', self.seller)
+        self.client.force_login(self.seller)
+        self.client.get(reverse('toggle_coupon', args=[cupom.pk]))
+        cupom.refresh_from_db()
+        self.assertTrue(cupom.active)
+        self.client.post(reverse('toggle_coupon', args=[cupom.pk]))
+        cupom.refresh_from_db()
+        self.assertFalse(cupom.active)
+        self.client.force_login(self.other_seller)
+        self.assertEqual(self.client.post(reverse('toggle_coupon', args=[cupom.pk])).status_code, 404)
+
+    def test_unused_coupon_can_be_deleted(self):
+        cupom = self.coupon('LOJA10', self.seller)
+        self.client.force_login(self.seller)
+        self.client.post(reverse('delete_coupon', args=[cupom.pk]))
+        self.assertFalse(Coupon.objects.exists())
+
+    def test_create_coupon_sets_owner(self):
+        dados = {'kind': 'PERCENT', 'value': '10', 'min_order_value': '0', 'per_user_limit': '1',
+                 'starts_at': timezone.localtime().strftime('%Y-%m-%dT%H:%M'), 'is_public': 'on'}
+        self.client.force_login(self.seller)
+        self.client.post(reverse('create_coupon'), {**dados, 'code': 'MINHA10'})
+        staff = User.objects.create_user('staff', password='senha12345', is_staff=True)
+        self.client.force_login(staff)
+        self.client.post(reverse('create_coupon'), {**dados, 'code': 'MEGA10'})
+        self.assertEqual(Coupon.objects.get(code='MINHA10').seller, self.seller)
+        self.assertIsNone(Coupon.objects.get(code='MEGA10').seller)
+
+    def test_edit_keeps_code(self):
+        cupom = self.coupon('LOJA10', self.seller)
+        self.client.force_login(self.seller)
+        self.client.post(reverse('edit_coupon', args=[cupom.pk]), {
+            'code': 'OUTRO', 'kind': 'PERCENT', 'value': '15', 'min_order_value': '0', 'per_user_limit': '1',
+            'starts_at': timezone.localtime().strftime('%Y-%m-%dT%H:%M'), 'is_public': 'on',
+        })
+        cupom.refresh_from_db()
+        self.assertEqual((cupom.code, cupom.value), ('LOJA10', Decimal('15.00')))
+
+    def test_staff_sees_management_instead_of_wallet(self):
+        staff = User.objects.create_user('staff', password='senha12345', is_staff=True)
+        self.client.force_login(staff)
+        self.assertRedirects(self.client.get(reverse('my_coupons')), reverse('manage_coupons'))
+
+    def test_redeem_through_my_coupons(self):
+        self.coupon('SEGREDO', is_public=False)
+        self.client.force_login(self.buyer)
+        self.client.post(reverse('my_coupons'), {'code': 'segredo'})
+        self.assertTrue(SavedCoupon.objects.filter(user=self.buyer, coupon__code='SEGREDO').exists())
+
+class CouponModelTests(TestCase):
+    def test_discount_for(self):
+        self.assertEqual(Coupon(kind='PERCENT', value=Decimal('15')).discount_for(Decimal('99.99')), Decimal('15.00'))
+        self.assertEqual(Coupon(kind='PERCENT', value=Decimal('50'), max_discount=Decimal('20')).discount_for(Decimal('100')), Decimal('20.00'))
+        self.assertEqual(Coupon(kind='FIXED', value=Decimal('30')).discount_for(Decimal('100')), Decimal('30.00'))
+        self.assertEqual(Coupon(kind='FIXED', value=Decimal('30')).discount_for(Decimal('25')), Decimal('25.00'))
+
+    def test_headline_and_conditions(self):
+        self.assertEqual(Coupon(kind='PERCENT', value=Decimal('12.50')).headline, '12,5% OFF')
+        self.assertEqual(Coupon(kind='FIXED', value=Decimal('15.00')).headline, 'R$ 15 OFF')
+        self.assertEqual(Coupon(kind='FIXED', value=Decimal('1500.50')).headline, 'R$ 1.500,50 OFF')
+        cupom = Coupon(kind='PERCENT', value=Decimal('10'), max_discount=Decimal('30'), min_order_value=Decimal('100'),
+                       first_purchase_only=True, per_user_limit=3)
+        self.assertEqual(cupom.conditions, [
+            'Compras acima de R$ 100', 'Até R$ 30 de desconto', 'Primeira compra na MegaGame', '3 usos por cliente',
+        ])
+        self.assertEqual(Coupon(kind='FIXED', value=Decimal('5')).conditions, ['Sem valor mínimo'])
+
+class CouponServiceTests(CouponTestCase):
+    def fake(self, **kwargs):
+        agora = timezone.now()
+        base = {'active': True, 'starts_at': agora - timedelta(days=1), 'ends_at': None, 'seller_id': None,
+                'usage_limit': None, 'used_total': 0, 'used_by_user': 0, 'per_user_limit': 1,
+                'first_purchase_only': False, 'is_platform': True}
+        base.update(kwargs)
+        return SimpleNamespace(**base)
+
+    def test_blocking_reason_order(self):
+        agora = timezone.now()
+        casos = [
+            ({'active': False, 'ends_at': agora - timedelta(days=1)}, 'Cupom encerrado'),
+            ({'ends_at': agora - timedelta(seconds=1)}, 'Cupom expirado'),
+            ({'seller_id': self.buyer.pk, 'is_platform': False}, 'Este cupom é da sua própria loja'),
+            ({'usage_limit': 2, 'used_total': 2, 'used_by_user': 1}, 'Cupom esgotado'),
+            ({'used_by_user': 1}, 'Você já usou este cupom'),
+            ({'used_by_user': 3, 'per_user_limit': 3}, 'Você atingiu o limite de usos deste cupom'),
+            ({'first_purchase_only': True}, 'Exclusivo para a primeira compra na MegaGame'),
+            ({'first_purchase_only': True, 'is_platform': False, 'seller_id': self.seller.pk}, 'Exclusivo para a primeira compra na loja'),
+        ]
+        for dados, motivo in casos:
+            with self.subTest(motivo=motivo):
+                self.assertEqual(blocking_reason(self.fake(**dados), self.buyer, {self.seller.pk}, agora), motivo)
+        self.assertTrue(blocking_reason(self.fake(starts_at=agora + timedelta(days=1)), self.buyer, set(), agora).startswith('Válido a partir de'))
+        self.assertIsNone(blocking_reason(self.fake(first_purchase_only=True), self.buyer, set(), agora))
+
+    def test_coupon_status(self):
+        agora = timezone.now()
+        self.assertEqual(coupon_status(self.fake(active=False), agora)[0], 'Encerrado')
+        self.assertEqual(coupon_status(self.fake(ends_at=agora), agora)[0], 'Expirado')
+        self.assertEqual(coupon_status(self.fake(usage_limit=1, used_total=1), agora)[0], 'Esgotado')
+        self.assertEqual(coupon_status(self.fake(starts_at=agora + timedelta(hours=1)), agora)[0], 'Agendado')
+        self.assertEqual(coupon_status(self.fake(), agora), ('Ativo', 'badge-paid'))
+
+    def test_distribution_respects_caps_and_total(self):
+        partes = _distribuir(Decimal('10.00'), [Decimal('100'), Decimal('200')], [Decimal('10'), Decimal('20')])
+        self.assertEqual(partes, [Decimal('3.33'), Decimal('6.67')])
+        partes = _distribuir(Decimal('10.00'), [Decimal('100'), Decimal('100')], [Decimal('2'), Decimal('20')])
+        self.assertEqual(partes, [Decimal('2'), Decimal('8.00')])
+        self.assertEqual(sum(partes), Decimal('10.00'))
+
+    def test_code_helpers(self):
+        self.assertEqual(normalize_code(' mega 10 '), 'MEGA10')
+        self.assertEqual(normalize_code(None), '')
+        self.assertEqual(parse_choice(None), 'auto')
+        self.assertEqual(parse_choice('auto'), 'auto')
+        self.assertEqual(parse_choice('7'), 7)
+        self.assertIsNone(parse_choice(''))
+
+    def test_redeem_code_errors(self):
+        self.assertEqual(redeem_code(self.buyer, '  ')[1], 'Digite o código do cupom')
+        self.coupon('PROPRIO', self.buyer)
+        self.assertIn('própria loja', redeem_code(self.buyer, 'proprio')[1])
+        self.coupon('DESATIVADO', active=False)
+        self.assertEqual(redeem_code(self.buyer, 'desativado')[1], 'Este cupom não está mais disponível')
+        self.assertFalse(SavedCoupon.objects.exists())
+
+    def test_saved_scheduled_coupon_shows_when_valid(self):
+        self.coupon('BREVE', is_public=False, starts_at=timezone.now() + timedelta(days=1))
+        cupom, erro = redeem_code(self.buyer, 'breve')
+        self.assertIsNone(erro)
+        self.assertEqual(self.quote(self.game)['plataforma']['opcoes'], [])
+        Coupon.objects.filter(pk=cupom.pk).update(starts_at=timezone.now() - timedelta(minutes=1))
+        self.assertEqual(self.quote(self.game)['desconto_plataforma'], Decimal('20.00'))
+
+    def test_manual_choice_overrides_best(self):
+        self.coupon('LOJA10', self.seller)
+        menor = self.coupon('LOJA5', self.seller, value=Decimal('5'))
+        quote = self.quote(self.game, escolhas={f'cupom_loja_{self.seller.pk}': menor.pk})
+        self.assertEqual(quote['desconto_lojas'], Decimal('10.00'))
+
+    def test_pickup_requires_product_flag(self):
+        cart = self.fill_cart(self.game)
+        quote = build_quote(self.buyer, cart, pickups={cart[0].pk: True})
+        self.assertFalse(quote['pedidos'][0].pickup)
+
+class CouponFormRuleTests(CouponTestCase):
+    def form(self, seller=None, instance=None, **dados):
+        base = {'kind': 'PERCENT', 'value': '10', 'min_order_value': '0', 'per_user_limit': '1',
+                'starts_at': timezone.localtime().strftime('%Y-%m-%dT%H:%M'), 'is_public': 'on'}
+        base.update(dados)
+        return CouponForm(base, seller=seller, instance=instance)
+
+    def test_end_before_start(self):
+        ontem = (timezone.localtime() - timedelta(days=1)).strftime('%Y-%m-%dT%H:%M')
+        self.assertFalse(self.form(seller=self.seller, ends_at=ontem).is_valid())
+
+    def test_percent_limit(self):
+        self.assertFalse(self.form(seller=self.seller, value='101').is_valid())
+        self.assertTrue(self.form(seller=self.seller, value='100').is_valid())
+
+    def test_store_fixed_value_must_be_below_minimum(self):
+        self.assertFalse(self.form(seller=self.seller, kind='FIXED', value='50', min_order_value='50').is_valid())
+        self.assertTrue(self.form(seller=self.seller, kind='FIXED', value='50', min_order_value='51').is_valid())
+
+    def test_fixed_coupon_drops_max_discount(self):
+        form = self.form(seller=self.seller, kind='FIXED', value='10', min_order_value='50', max_discount='5')
+        self.assertTrue(form.is_valid())
+        self.assertIsNone(form.cleaned_data['max_discount'])
+
+    def test_platform_coupon_follows_commission(self):
+        PlatformConfig.objects.create(commission_rate=Decimal('0'))
+        self.assertFalse(self.form(kind='FIXED', value='5', min_order_value='1000').is_valid())
+        self.assertFalse(self.form(value='1').is_valid())
+
+    def test_code_rules(self):
+        self.coupon('EXISTE')
+        self.assertFalse(self.form(code='existe').is_valid())
+        self.assertFalse(self.form(code='ABC').is_valid())
+        self.assertFalse(self.form(code='MEGA-10').is_valid())
+        form = self.form()
+        self.assertTrue(form.is_valid())
+        self.assertTrue(form.cleaned_data['code'].startswith('MEGA'))

@@ -138,3 +138,8 @@ MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 DATA_UPLOAD_MAX_MEMORY_SIZE = 52428800
 
 FILE_UPLOAD_MAX_MEMORY_SIZE = 10485760
+
+if 'test' in sys.argv:
+    import tempfile
+    PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
+    MEDIA_ROOT = tempfile.mkdtemp(prefix='megagame-test-media-')

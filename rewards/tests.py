@@ -1,15 +1,20 @@
 from datetime import timedelta
 from decimal import Decimal
-
-from django.contrib.auth.models import User
-from django.test import TestCase
+from django.contrib.auth.models import AnonymousUser, User
+from django.test import RequestFactory, TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from catalog.models import Category, Product, ProductReview, ProductVariant
-from orders.models import Cart, CartItem, Commission, Order
+from .context_processors import coin_balance
 from .models import CoinTransaction
-from .services import balance, checkin_status, do_checkin, level_info, sync_wallet
+from .services import (
+    balance, cashback_for, checkin_status, coin_cap, coins_to_brl, credit_review, do_checkin, expected_cashback, level_info,
+    redeem_rate, redeemable_cap, sync_wallet,
+)
+from .templatetags.rewards_extras import coins, review_reward, signed_coins
+from accounts.models import SellerReview
+from catalog.models import Category, Product, ProductReview, ProductVariant
+from orders.models import Cart, CartItem, Commission, Dispute, Order, PlatformConfig
 
 class RewardsTestCase(TestCase):
     def setUp(self):
@@ -207,3 +212,142 @@ class PageTests(RewardsTestCase):
         self.client.force_login(self.buyer)
         self.client.post(reverse('coin_checkin'))
         self.assertEqual(balance(self.buyer), 5)
+
+class FilterTests(TestCase):
+    def test_coins(self):
+        self.assertEqual(coins(1234567), '1.234.567')
+        self.assertEqual(coins('15'), '15')
+        self.assertIsNone(coins(None))
+        self.assertEqual(coins('abc'), 'abc')
+
+    def test_signed_coins(self):
+        self.assertEqual(signed_coins(1500), '+1.500')
+        self.assertEqual(signed_coins(-20), '−20')
+        self.assertEqual(signed_coins(0), '0')
+        self.assertEqual(signed_coins('x'), 'x')
+
+    def test_review_reward_tag(self):
+        self.assertEqual(review_reward(), 20)
+        PlatformConfig.objects.update(coins_review_reward=35)
+        self.assertEqual(review_reward(), 35)
+
+class CalculationTests(RewardsTestCase):
+    def test_conversions(self):
+        self.assertEqual(coins_to_brl(150), Decimal('1.50'))
+        config = PlatformConfig.load()
+        self.assertEqual(cashback_for(Decimal('199.99'), config, Decimal('1')), 199)
+        self.assertEqual(cashback_for(Decimal('100.00'), config, Decimal('2')), 200)
+
+    def test_redeem_rate_never_above_commission(self):
+        config = PlatformConfig(coins_max_redeem_rate=Decimal('15.00'), commission_rate=Decimal('10.00'))
+        self.assertEqual(redeem_rate(config), Decimal('10.00'))
+        config.coins_max_redeem_rate = Decimal('5.00')
+        self.assertEqual(redeem_rate(config), Decimal('5.00'))
+        self.assertEqual(redeemable_cap(Decimal('200.00'), config), 1000)
+
+    def test_coin_cap_discounts_platform_coupon(self):
+        config = PlatformConfig.load()
+        pedido = Order(total_price=Decimal('200.00'))
+        self.assertEqual(coin_cap(pedido, config), 2000)
+        pedido.seller_coupon_discount = Decimal('50.00')
+        self.assertEqual(coin_cap(pedido, config), 1500)
+        pedido.platform_coupon_discount = Decimal('10.00')
+        self.assertEqual(coin_cap(pedido, config), 500)
+        pedido.platform_coupon_discount = Decimal('20.00')
+        self.assertEqual(coin_cap(pedido, config), 0)
+
+    def test_level_progress(self):
+        info = level_info(self.buyer)
+        self.assertEqual((info['atual']['nome'], info['progresso'], info['faltam']), ('Bronze', 0, Decimal('500')))
+
+        self.make_order('COMPLETED', total=Decimal('4000.00'))
+        sync_wallet(self.buyer)
+        info = level_info(self.buyer)
+        self.assertEqual(info['atual']['nome'], 'Diamante')
+        self.assertIsNone(info['proximo'])
+        self.assertEqual(info['progresso'], 100)
+
+    def test_level_ignores_orders_without_cashback(self):
+        self.make_order('SHIPPED', total=Decimal('4000.00'))
+        self.assertEqual(level_info(self.buyer)['atual']['nome'], 'Bronze')
+
+    def test_level_uses_amount_after_discounts(self):
+        self.make_order('COMPLETED', total=Decimal('600.00'), seller_coupon_discount=Decimal('150.00'))
+        sync_wallet(self.buyer)
+        self.assertEqual(level_info(self.buyer)['atual']['nome'], 'Bronze')
+
+class WalletSyncTests(RewardsTestCase):
+    def test_free_orders_earn_nothing(self):
+        self.make_order('COMPLETED', total=Decimal('0.00'))
+        sync_wallet(self.buyer)
+        self.assertFalse(CoinTransaction.objects.exists())
+
+    def test_cashback_after_discounts(self):
+        self.make_order('COMPLETED', seller_coupon_discount=Decimal('20.00'), platform_coupon_discount=Decimal('10.00'))
+        sync_wallet(self.buyer)
+        self.assertEqual(balance(self.buyer), 170)
+
+    def test_refund_for_returned_and_refund_dispute(self):
+        devolvido = self.make_order('RETURNED', coins_used=300)
+        reembolsado = self.make_order('CANCELLED_NO_RETURN', coins_used=200)
+        Dispute.objects.create(order=reembolsado, opened_by=self.buyer, reason='-', status='RESOLVED_BUYER_REFUND')
+        mantido = self.make_order('CANCELLED_NO_RETURN', coins_used=100)
+        Dispute.objects.create(order=mantido, opened_by=self.buyer, reason='-', status='RESOLVED_SELLER')
+        Order.objects.filter(pk=mantido.pk).update(updated_at=timezone.now() - timedelta(days=30))
+        sync_wallet(self.buyer)
+        self.assertEqual(
+            set(CoinTransaction.objects.filter(kind='REFUND').values_list('order_id', 'amount')),
+            {(devolvido.pk, 300), (reembolsado.pk, 200)},
+        )
+
+    def test_expected_cashback(self):
+        self.make_order('PAID')
+        self.make_order('SHIPPED', total=Decimal('100.00'))
+        self.make_order('PENDING')
+        self.make_order('CANCELLED')
+        self.assertEqual(expected_cashback(self.buyer), 300)
+
+class ReviewCreditTests(RewardsTestCase):
+    def test_seller_review_rewarded(self):
+        SellerReview.objects.create(seller=self.seller, reviewer=self.buyer, rating=Decimal('4.0'))
+        self.assertEqual(balance(self.buyer), 20)
+
+    def test_credit_is_idempotent_per_reference(self):
+        credit_review(self.buyer, 'produto:1', '-')
+        credit_review(self.buyer, 'produto:1', '-')
+        credit_review(self.buyer, 'produto:2', '-')
+        self.assertEqual(balance(self.buyer), 40)
+
+    def test_zero_reward_disables_credit(self):
+        PlatformConfig.objects.create(coins_review_reward=0)
+        ProductReview.objects.create(product=self.product, reviewer=self.buyer, rating=Decimal('5.0'))
+        self.assertFalse(CoinTransaction.objects.exists())
+
+    def test_editing_review_does_not_pay_again(self):
+        review = ProductReview.objects.create(product=self.product, reviewer=self.buyer, rating=Decimal('3.0'))
+        review.rating = Decimal('4.0')
+        review.save()
+        self.assertEqual(balance(self.buyer), 20)
+
+class AccessTests(RewardsTestCase):
+    def test_staff_has_no_wallet(self):
+        staff = User.objects.create_user('equipe', password='senha12345', is_staff=True)
+        self.client.force_login(staff)
+        self.assertRedirects(self.client.get(reverse('wallet')), reverse('home'))
+        self.client.post(reverse('coin_checkin'))
+        self.assertFalse(CoinTransaction.objects.exists())
+
+    def test_checkin_requires_post(self):
+        self.client.force_login(self.buyer)
+        self.client.get(reverse('coin_checkin'))
+        self.assertEqual(balance(self.buyer), 0)
+
+    def test_balance_context_processor(self):
+        self.give(42)
+        request = RequestFactory().get('/')
+        request.user = self.buyer
+        self.assertEqual(coin_balance(request), {'coin_balance': 42})
+        request.user = AnonymousUser()
+        self.assertEqual(coin_balance(request), {})
+        request.user = User.objects.create_user('equipe', password='senha12345', is_staff=True)
+        self.assertEqual(coin_balance(request), {})

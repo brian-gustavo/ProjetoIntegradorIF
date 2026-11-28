@@ -1,19 +1,21 @@
 from datetime import timedelta
 from decimal import Decimal
-from django.contrib.auth.models import User
-from django.test import TestCase
+from django.contrib.auth.models import AnonymousUser, User
+from django.test import RequestFactory, TestCase
 from django.urls import reverse
 from django.utils import timezone
 
+from .context_processors import trade_count
+from .models import OWNER, PROPOSER, TradeProposal
+from .services import (
+    MESSAGE_MAX_LENGTH, accept, awaiting_count, cancel, counter, decline, describe, expire_trades, fee_shares, inbox, mark_paid,
+    other, propose, propose_blocker, tradeable_variants, withdraw,
+)
 from auctions.models import Auction
 from auctions.services import publish as publish_auction
 from catalog.models import Category, Product, ProductVariant
 from orders.models import Commission, Order, PlatformConfig
 from orders.views import _create_mp_preference, _finalize_delivery
-from .models import OWNER, PROPOSER, TradeProposal
-from .services import (
-    accept, awaiting_count, cancel, counter, decline, expire_trades, inbox, mark_paid, propose, tradeable_variants, withdraw,
-)
 
 class TradeTestCase(TestCase):
     def setUp(self):
@@ -341,3 +343,81 @@ class TradeViewTests(TradeTestCase):
         for url in (reverse('trade_list'), reverse('product_detail', args=[self.alvo.pk]), reverse('home'), reverse('my_trades')):
             self.assertEqual(self.client.get(url).status_code, 200)
         self.assertContains(self.client.get(reverse('trade_list')), 'Zelda')
+
+class TradeRuleTests(TradeTestCase):
+    def test_fee_shares(self):
+        self.assertEqual(fee_shares(Decimal('5.01')), {'total': Decimal('5.01'), PROPOSER: Decimal('2.51'), OWNER: Decimal('2.50')})
+        self.assertEqual(fee_shares(Decimal('0.00'))[PROPOSER], Decimal('0.00'))
+        self.assertEqual(fee_shares()['total'], Decimal('0.00'))
+
+    def test_other_side(self):
+        self.assertEqual(other(PROPOSER), OWNER)
+        self.assertEqual(other(OWNER), PROPOSER)
+
+    def test_staff_cannot_propose(self):
+        staff = User.objects.create_user('equipe', password='senha12345', is_staff=True)
+        self.assertIn('equipe', propose_blocker(self.alvo, staff))
+
+    def test_out_of_stock_listing(self):
+        ProductVariant.objects.filter(pk=self.alvo_variant.pk).update(quantity=0)
+        self.assertIn('sem estoque', propose_blocker(self.alvo, self.bruno))
+
+    def test_unpublished_or_deleted_listing(self):
+        Product.objects.filter(pk=self.alvo.pk).update(published=False)
+        self.alvo.refresh_from_db()
+        self.assertIn('não aceita', propose_blocker(self.alvo, self.bruno))
+
+    def test_max_items(self):
+        itens = [self.make_product(self.bruno, f'Jogo {i}', '10.00').variants.get() for i in range(6)]
+        _, erro = self.propose(items=itens)
+        self.assertIn('no máximo 5', erro)
+
+    def test_duplicate_items_count_once(self):
+        proposal, erro = self.propose(items=[self.jogo, self.jogo])
+        self.assertIsNone(erro)
+        self.assertEqual(proposal.items.count(), 1)
+
+    def test_negative_cash(self):
+        _, erro = self.propose(cash='-5.00', payer=PROPOSER)
+        self.assertIn('valor de volta válido', erro)
+
+    def test_message_is_trimmed_to_limit(self):
+        proposal, _ = propose(self.alvo.pk, self.bruno, self.alvo_variant.pk, [self.jogo.pk], Decimal('0'), '', '  ' + 'x' * 600)
+        self.assertEqual(len(proposal.events.get().message), MESSAGE_MAX_LENGTH)
+
+    def test_description(self):
+        proposal, _ = self.propose(items=[self.jogo, self.controle], cash='15.00', payer=PROPOSER)
+        self.assertEqual(describe(proposal), 'Mario (Padrão) + Controle (Padrão) por Zelda (Padrão), com volta de R$ 15,00 paga por bruno')
+
+    def test_expired_proposal_allows_new_one(self):
+        proposal, _ = self.propose()
+        TradeProposal.objects.filter(pk=proposal.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
+        _, erro = self.propose(items=[self.controle])
+        self.assertIsNone(erro)
+
+    def test_expire_trades_keeps_live_proposals(self):
+        vencida, _ = self.propose()
+        viva, _ = self.propose(product=self.make_product(self.carla, 'Kirby', '60.00', accepts_trade=True), items=[self.controle])
+        TradeProposal.objects.filter(pk=vencida.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
+        expire_trades()
+        expire_trades()
+        vencida.refresh_from_db()
+        viva.refresh_from_db()
+        self.assertEqual((vencida.status, viva.status), ('EXPIRED', 'PENDING'))
+        self.assertEqual(vencida.events.filter(kind='EXPIRED').count(), 1)
+
+    def test_outsider_cannot_act(self):
+        proposal, _ = self.propose()
+        for acao in (lambda: decline(proposal.pk, self.carla), lambda: withdraw(proposal.pk, self.carla)):
+            _, erro = acao()
+            self.assertIsNotNone(erro)
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.status, 'PENDING')
+
+    def test_trade_count_context_processor(self):
+        self.propose()
+        request = RequestFactory().get('/')
+        request.user = self.ana
+        self.assertEqual(trade_count(request), {'trade_count': 1})
+        request.user = AnonymousUser()
+        self.assertEqual(trade_count(request), {})

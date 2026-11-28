@@ -1,18 +1,23 @@
 from datetime import timedelta
 from decimal import Decimal
 from django.contrib.auth.models import User
+from django.core.management import call_command
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
+from io import StringIO
+from types import SimpleNamespace
 
-from catalog.models import Category, Product
-from orders.models import Order
 from .forms import AuctionForm
 from .models import Auction, Bid, SecondChanceOffer
 from .services import (
-    buy_now, can_relist, cancel_unpaid, close_expired_auctions, end_early, increment_for, place_bid, publish, relist,
-    respond_second_chance, retract_bids, second_chance_candidates, send_second_chance,
+    apply_edit, buy_now, can_cancel_unpaid, can_relist, cancel_unpaid, close_expired_auctions, close_for_deletion, end_early,
+    increment_for, increment_table, mask_username, minimum_bid, parse_amount, place_bid, publish, relist,
+    respond_second_chance, retract_bids, second_chance_candidates, send_second_chance, suggested_bids,
 )
+from .templatetags.auction_extras import ends_soon, masked, time_left
+from catalog.models import Category, Product
+from orders.models import Order
 
 class AuctionTestCase(TestCase):
     def setUp(self):
@@ -461,3 +466,144 @@ class DashboardTests(AuctionTestCase):
 
         pdf = self.client.get(reverse('admin_dashboard_pdf'))
         self.assertEqual(pdf['Content-Type'], 'application/pdf')
+
+class HelperTests(TestCase):
+    def test_parse_amount(self):
+        casos = {'150': Decimal('150.00'), '1.234,5': Decimal('1234.50'), 'R$ 10,99': Decimal('10.99'),
+                 '0': None, '-3': None, 'abc': None, '': None, None: None, 'NaN': None}
+        for entrada, esperado in casos.items():
+            with self.subTest(entrada=entrada):
+                self.assertEqual(parse_amount(entrada), esperado)
+
+    def test_mask_username(self):
+        self.assertEqual(mask_username('ab'), 'a***')
+        self.assertEqual(mask_username('joao'), 'j***o')
+        self.assertEqual(masked(None), 'usuário removido')
+        self.assertEqual(masked(SimpleNamespace(username='carla')), 'c***a')
+
+    def test_increment_table_is_contiguous(self):
+        tabela = increment_table()
+        self.assertEqual(tabela[0]['de'], Decimal('0.00'))
+        self.assertIsNone(tabela[-1]['ate'])
+        for anterior, atual in zip(tabela, tabela[1:]):
+            self.assertEqual(anterior['ate'] + Decimal('0.01'), atual['de'])
+
+    def test_suggested_bids_start_at_minimum(self):
+        sugestoes = suggested_bids(Decimal('100.00'))
+        self.assertEqual(sugestoes[0], Decimal('100.00'))
+        self.assertEqual(sugestoes, sorted(set(sugestoes)))
+
+    def test_time_left(self):
+        agora = timezone.now()
+        self.assertEqual(time_left(agora - timedelta(seconds=5)), 'Encerrado')
+        self.assertEqual(time_left(agora + timedelta(days=2, hours=3, minutes=1)), '2d 3h')
+        self.assertEqual(time_left(agora + timedelta(hours=5, minutes=10, seconds=30)), '5h 10min')
+        self.assertEqual(time_left(agora + timedelta(minutes=4, seconds=20.5)), '4min 20s')
+        self.assertTrue(ends_soon(agora + timedelta(hours=23)))
+        self.assertFalse(ends_soon(agora + timedelta(days=2)))
+
+class ServiceRuleTests(AuctionTestCase):
+    def test_publish_creates_single_unit_variant(self):
+        auction = self.make_auction(start='80.00')
+        variante = auction.product.variants.get()
+        self.assertEqual((variante.name, variante.quantity, variante.price), ('Leilão', 1, Decimal('80.00')))
+        self.assertTrue(auction.product.published)
+        self.assertEqual(auction.ends_at - auction.starts_at, timedelta(days=7))
+        self.assertEqual(minimum_bid(auction), Decimal('80.00'))
+
+    def test_invalid_amount(self):
+        auction = self.make_auction()
+        _, erro = place_bid(auction.pk, self.ana, None)
+        self.assertEqual(erro, 'Informe um valor de lance válido.')
+
+    def test_seller_cannot_buy_now(self):
+        auction = self.make_auction(buy_now_price='200.00')
+        order, erro = buy_now(auction.pk, self.seller)
+        self.assertIsNone(order)
+        self.assertIn('próprio leilão', erro)
+
+    def test_close_without_bids_is_unsold(self):
+        auction = self.make_auction()
+        self.expire(auction)
+        self.assertEqual(auction.status, 'UNSOLD')
+        self.assertIsNotNone(auction.closed_at)
+        self.assertFalse(Order.objects.exists())
+
+    def test_apply_edit_resets_price_and_end(self):
+        auction = self.make_auction()
+        auction.start_price, auction.duration_days = Decimal('90.00'), 3
+        apply_edit(auction)
+        auction.refresh_from_db()
+        self.assertEqual(auction.current_price, Decimal('90.00'))
+        self.assertEqual(auction.ends_at - auction.starts_at, timedelta(days=3))
+        self.assertEqual(auction.product.variants.get().price, Decimal('90.00'))
+
+    def test_close_for_deletion(self):
+        com_lance = self.make_auction()
+        self.bid(com_lance, self.ana, '120.00')
+        self.assertIsNotNone(close_for_deletion(com_lance))
+
+        sem_lance = self.make_auction()
+        self.assertIsNone(close_for_deletion(sem_lance))
+        sem_lance.refresh_from_db()
+        self.assertTrue(sem_lance.ended_early)
+        self.assertEqual(sem_lance.status, 'UNSOLD')
+
+    def test_end_early_only_by_seller(self):
+        auction = self.make_auction()
+        with self.assertRaises(Auction.DoesNotExist):
+            end_early(auction.pk, self.ana)
+
+    def test_cannot_cancel_unpaid_before_deadline(self):
+        auction = self.make_auction()
+        self.bid(auction, self.ana, '150.00')
+        self.expire(auction)
+        self.assertFalse(can_cancel_unpaid(auction))
+        Auction.objects.filter(pk=auction.pk).update(payment_due_at=timezone.now() - timedelta(minutes=1))
+        auction.refresh_from_db()
+        self.assertTrue(can_cancel_unpaid(auction))
+        cancel_unpaid(auction)
+        auction.order.refresh_from_db()
+        self.assertEqual(auction.order.status, 'CANCELLED')
+
+class CommandTests(AuctionTestCase):
+    def test_close_auctions_command(self):
+        vencido = self.make_auction()
+        self.make_auction()
+        Auction.objects.filter(pk=vencido.pk).update(ends_at=timezone.now() - timedelta(seconds=1))
+        saida = StringIO()
+        call_command('close_auctions', stdout=saida)
+        self.assertIn('1 leilão(ões) encerrado(s).', saida.getvalue())
+        self.assertEqual(Auction.objects.filter(status='ACTIVE').count(), 1)
+
+class ViewGuardTests(AuctionTestCase):
+    def test_invalid_amount_via_view(self):
+        auction = self.make_auction()
+        self.client.force_login(self.ana)
+        self.client.post(reverse('place_bid', args=[auction.product_id]), {'amount': 'abc'})
+        self.assertFalse(Bid.objects.exists())
+        self.client.get(reverse('place_bid', args=[auction.product_id]), {'amount': '150'})
+        self.assertFalse(Bid.objects.exists())
+
+    def test_seller_cannot_watch_own_auction(self):
+        auction = self.make_auction()
+        self.client.force_login(self.seller)
+        self.client.post(reverse('toggle_watch', args=[auction.product_id]))
+        self.assertFalse(auction.watches.exists())
+        self.client.force_login(self.ana)
+        self.client.post(reverse('toggle_watch', args=[auction.product_id]))
+        self.assertTrue(auction.watches.filter(user=self.ana).exists())
+        self.client.post(reverse('toggle_watch', args=[auction.product_id]))
+        self.assertFalse(auction.watches.exists())
+
+    def test_setup_only_for_own_draft(self):
+        product = Product.objects.create(category=self.category, seller=self.seller, title='Rascunho', description='-')
+        self.client.force_login(self.ana)
+        self.assertEqual(self.client.get(reverse('setup_auction', args=[product.pk])).status_code, 404)
+
+    def test_buy_now_via_view_goes_to_payment(self):
+        auction = self.make_auction(buy_now_price='200.00')
+        self.client.force_login(self.ana)
+        resposta = self.client.post(reverse('buy_now', args=[auction.product_id]))
+        order = Order.objects.get()
+        self.assertRedirects(resposta, reverse('resume_payment', args=[order.pk]), fetch_redirect_response=False)

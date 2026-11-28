@@ -45,7 +45,19 @@ def add_to_cart(request, product_id):
     if request.method == 'POST':
         variant_id = request.POST.get('variant_id')
         variant = get_object_or_404(ProductVariant, pk=variant_id, product=product)
-        quantity = int(request.POST.get('quantity', 1))
+        try:
+            quantity = int(request.POST.get('quantity', 1))
+        except (TypeError, ValueError):
+            return render(request, 'orders/add_to_cart.html', {
+                'product': product,
+                'error': 'Quantidade inválida',
+            })
+
+        if quantity < 1:
+            return render(request, 'orders/add_to_cart.html', {
+                'product': product,
+                'error': 'A quantidade mínima é 1',
+            })
 
         if quantity > variant.quantity:
             return render(request, 'orders/add_to_cart.html', {
@@ -521,6 +533,8 @@ def _get_period_range(request):
         try:
             inicio = date.fromisoformat(request.GET.get('inicio', ''))
             fim = date.fromisoformat(request.GET.get('fim', ''))
+            if fim < inicio:
+                inicio, fim = fim, inicio
         except ValueError:
             preset = '30d'
             inicio, fim = hoje - timedelta(days=29), hoje
@@ -1493,7 +1507,7 @@ def mp_pay_next(request):
     order_ids = request.session.get('mp_pending_orders', [])
     orders = list(Order.objects.filter(
         pk__in=order_ids, buyer=request.user, status='PENDING'
-    ).select_related('product__seller', 'variant'))
+    ).select_related('product__seller', 'variant').order_by('pk'))
 
     if not orders:
         request.session.pop('mp_pending_orders', None)

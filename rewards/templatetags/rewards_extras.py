@@ -20,4 +20,6 @@ def signed_coins(value):
         value = int(value)
     except (TypeError, ValueError):
         return value
+    if value == 0:
+        return '0'
     return f"{'+' if value > 0 else '−'}{coins(abs(value))}"

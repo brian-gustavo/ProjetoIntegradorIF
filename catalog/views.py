@@ -1,5 +1,4 @@
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlencode
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
@@ -7,6 +6,7 @@ from django.db.models import Avg, Count, F, Max, Min, OuterRef, Subquery, Sum
 from django.http import JsonResponse
 from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse
+from urllib.parse import urlencode
 
 from .forms import ProductForm, ProductVariantFormSet, ProductReviewForm
 from .models import Category, Product, ProductImage, ProductVariant, ProductReview
@@ -435,6 +435,7 @@ def manage_variants(request, product_id):
         'variant_formset': variant_formset,
     })
 
+@login_required
 def my_products(request):
     close_expired_auctions()
     qs = Product.objects.filter(seller=request.user, deleted=False).annotate(

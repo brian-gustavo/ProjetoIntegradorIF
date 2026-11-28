@@ -64,6 +64,10 @@ def profile_settings(request):
 def review_seller(request, seller_id):
     seller = get_object_or_404(User, pk=seller_id)
 
+    if request.user.is_staff:
+        messages.error(request, 'Contas da equipe não podem avaliar vendedores.')
+        return redirect('home')
+
     if seller == request.user:
         messages.error(request, 'Você não pode avaliar a si mesmo.')
         return redirect('my_orders')
