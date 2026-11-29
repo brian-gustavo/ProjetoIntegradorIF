@@ -77,9 +77,9 @@ class RedemptionTests(RewardsTestCase):
     def test_redemption_is_capped_by_commission(self):
         self.give(5000)
         order = self.checkout()
-        self.assertEqual(order.coins_used, 2000)
-        self.assertEqual(order.coins_discount, Decimal('20.00'))
-        self.assertEqual(balance(self.buyer), 3000)
+        self.assertEqual(order.coins_used, 1600)
+        self.assertEqual(order.coins_discount, Decimal('16.00'))
+        self.assertEqual(balance(self.buyer), 3400)
 
     def test_redemption_limited_by_balance(self):
         self.give(150)
@@ -170,9 +170,9 @@ class AdminDashboardTests(RewardsTestCase):
         self.assertEqual(m['descontos'], Decimal('20.00'))
         self.assertEqual(m['comissao_liquida'], Decimal('0.00'))
         self.assertEqual(m['pedidos_com_moedas'], 1)
-        self.assertEqual(m['emitidas'], 5000 + 180 + 200)
+        self.assertEqual(m['emitidas'], 5000 + 200)
         self.assertEqual(m['resgatadas_liquidas'], 2000)
-        self.assertEqual(m['em_circulacao'], 5000 - 2000 + 180 + 200)
+        self.assertEqual(m['em_circulacao'], 5000 - 2000 + 200)
 
     def test_pdf_builds(self):
         resposta = self.client.get(reverse('admin_dashboard_pdf'))
@@ -240,19 +240,19 @@ class CalculationTests(RewardsTestCase):
 
     def test_redeem_rate_never_above_commission(self):
         config = PlatformConfig(coins_max_redeem_rate=Decimal('15.00'), commission_rate=Decimal('10.00'))
-        self.assertEqual(redeem_rate(config), Decimal('10.00'))
+        self.assertEqual(redeem_rate(config), Decimal('8.00'))
         config.coins_max_redeem_rate = Decimal('5.00')
         self.assertEqual(redeem_rate(config), Decimal('5.00'))
         self.assertEqual(redeemable_cap(Decimal('200.00'), config), 1000)
 
     def test_coin_cap_discounts_platform_coupon(self):
         config = PlatformConfig.load()
-        pedido = Order(total_price=Decimal('200.00'))
-        self.assertEqual(coin_cap(pedido, config), 2000)
+        pedido = Order(total_price=Decimal('200.00'), commission_rate=Decimal('10.00'))
+        self.assertEqual(coin_cap(pedido, config), 1600)
         pedido.seller_coupon_discount = Decimal('50.00')
-        self.assertEqual(coin_cap(pedido, config), 1500)
+        self.assertEqual(coin_cap(pedido, config), 1200)
         pedido.platform_coupon_discount = Decimal('10.00')
-        self.assertEqual(coin_cap(pedido, config), 500)
+        self.assertEqual(coin_cap(pedido, config), 200)
         pedido.platform_coupon_discount = Decimal('20.00')
         self.assertEqual(coin_cap(pedido, config), 0)
 

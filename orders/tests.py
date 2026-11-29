@@ -85,8 +85,8 @@ class OrderModelTests(OrdersTestCase):
         self.assertEqual(order.amount_charged, Decimal('169.50'))
 
     def test_commission_uses_sale_amount(self):
-        order = Order(total_price=Decimal('199.99'), seller_coupon_discount=Decimal('0.04'))
-        dados = commission_for(order, Decimal('10.00'))
+        order = Order(total_price=Decimal('199.99'), seller_coupon_discount=Decimal('0.04'), commission_rate=Decimal('10.00'))
+        dados = commission_for(order)
         self.assertEqual(dados['gross_amount'], Decimal('199.95'))
         self.assertEqual(dados['commission_amount'], Decimal('20.00'))
         self.assertEqual(dados['net_amount'], Decimal('179.95'))
@@ -350,10 +350,9 @@ class RevenueProtectionTests(OrdersTestCase):
         self.client.force_login(self.buyer)
         self.client.post(reverse('checkout'), {'use_coins': '1'})
 
-        taxa = PlatformConfig.get_commission_rate()
         for pedido in Order.objects.all():
             with self.subTest(pedido=pedido.product.title):
-                comissao = commission_for(pedido, taxa)['commission_amount']
+                comissao = commission_for(pedido)['commission_amount']
                 self.assertLessEqual(pedido.platform_discount, comissao)
 
     def test_coins_fill_only_the_commission_left(self):
@@ -364,8 +363,8 @@ class RevenueProtectionTests(OrdersTestCase):
         self.client.post(reverse('checkout'), {'use_coins': '1'})
         pedido = Order.objects.get()
         self.assertEqual(pedido.platform_coupon_discount, Decimal('4.00'))
-        self.assertEqual(pedido.coins_discount, Decimal('6.00'))
-        self.assertEqual(pedido.platform_discount, Decimal('10.00'))
+        self.assertEqual(pedido.coins_discount, Decimal('4.00'))
+        self.assertEqual(pedido.platform_discount, Decimal('8.00'))
 
     def test_marketplace_fee_never_negative(self):
         pedido = self.make_order('PENDING', coins_discount=Decimal('15.00'))
@@ -731,7 +730,7 @@ class DisputeTests(OrdersTestCase):
     def setUp(self):
         super().setUp()
         self.pedido = self.make_order('RETURN_REQUESTED')
-        Commission.objects.create(order=self.pedido, **commission_for(self.pedido, Decimal('10.00')))
+        Commission.objects.create(order=self.pedido, **commission_for(self.pedido))
         self.return_request = ReturnRequest.objects.create(order=self.pedido, reason_category='Produto com defeito', description='-')
 
     def requested_days_ago(self, dias):
@@ -955,7 +954,7 @@ class SellerDashboardTests(OrdersTestCase):
         entregue = self.make_order('DELIVERED', quantity=2, total='200.00', seller_coupon_discount=Decimal('20.00'))
         concluido = self.make_order('COMPLETED', total='100.00')
         for pedido in (entregue, concluido):
-            Commission.objects.create(order=pedido, **commission_for(pedido, Decimal('10.00')))
+            Commission.objects.create(order=pedido, **commission_for(pedido))
         self.make_order('PAID')
         self.make_order('PREPARING')
         self.make_order('CANCELLED')
@@ -1047,7 +1046,7 @@ class AdminDashboardTests(OrdersTestCase):
     def test_report_numbers(self):
         for status, total in (('COMPLETED', '100.00'), ('DELIVERED', '300.00')):
             pedido = self.make_order(status, total=total)
-            Commission.objects.create(order=pedido, **commission_for(pedido, Decimal('10.00')))
+            Commission.objects.create(order=pedido, **commission_for(pedido))
         self.make_order('CANCELLED')
         self.client.force_login(self.staff)
         ctx = self.client.get(reverse('admin_dashboard')).context
@@ -1062,7 +1061,7 @@ class AdminDashboardTests(OrdersTestCase):
 
     def test_expenses_reduce_result(self):
         pedido = self.make_order('COMPLETED', total='500.00')
-        Commission.objects.create(order=pedido, **commission_for(pedido, Decimal('10.00')))
+        Commission.objects.create(order=pedido, **commission_for(pedido))
         Expense.objects.create(description='Servidor', amount=Decimal('30.00'), date=timezone.localdate())
         self.client.force_login(self.staff)
         gastos = self.client.get(reverse('admin_dashboard')).context['gastos']
@@ -1092,7 +1091,7 @@ class AdminDashboardTests(OrdersTestCase):
     def test_month_buckets_for_long_periods(self):
         self.client.force_login(self.staff)
         pedido = self.make_order('COMPLETED')
-        Commission.objects.create(order=pedido, **commission_for(pedido, Decimal('10.00')))
+        Commission.objects.create(order=pedido, **commission_for(pedido))
         ctx = self.client.get(reverse('admin_dashboard'), {'periodo': 'personalizado', 'inicio': '2020-01-01', 'fim': timezone.localdate().isoformat()}).context
         self.assertTrue(all(re.fullmatch(r'\d{2}/\d{4}', label) for label in ctx['serie']['labels']))
 

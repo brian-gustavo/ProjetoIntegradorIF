@@ -306,7 +306,7 @@ def _finalize_delivery(order):
     if order.total_price:
         Commission.objects.get_or_create(
             order=order,
-            defaults=commission_for(order, PlatformConfig.get_commission_rate()),
+            defaults=commission_for(order),
         )
 
     order.status = 'DELIVERED'
@@ -1388,7 +1388,7 @@ def resolve_dispute(request, dispute_id):
                 dispute.status = 'RESOLVED_SELLER'
                 order.status = 'COMPLETED'
                 if not hasattr(order, 'commission') and order.total_price:
-                    Commission.objects.create(order=order, **commission_for(order, PlatformConfig.get_commission_rate()))
+                    Commission.objects.create(order=order, **commission_for(order))
 
             dispute.save()
             order.save()
@@ -1450,11 +1450,10 @@ def _trade_charge_label(order):
     return ' e '.join(partes).capitalize()
 
 def _create_mp_preference(seller, seller_orders, mp_account, request):
-    rate = PlatformConfig.get_commission_rate()
-    total = sum(o.sale_amount for o in seller_orders)
-    marketplace_fee = (total * rate / Decimal('100')).quantize(Decimal('0.01'))
-    marketplace_fee = max(marketplace_fee - sum(o.platform_discount for o in seller_orders), Decimal('0'))
-    marketplace_fee += sum(o.trade_fee for o in seller_orders)
+    marketplace_fee = sum(
+        (max(commission_for(o)['commission_amount'] - o.platform_discount, Decimal('0')) + o.trade_fee for o in seller_orders),
+        Decimal('0'),
+    )
 
     items = [{
         'title': f'Troca #{o.trade_id} — {_trade_charge_label(o)}',

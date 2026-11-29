@@ -48,7 +48,8 @@ class CouponForm(forms.ModelForm):
     def __init__(self, *args, seller=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.seller = seller
-        self.commission_rate = PlatformConfig.get_commission_rate()
+        config = PlatformConfig.load()
+        self.subsidy_rate = max(config.commission_rate - config.min_margin_rate, Decimal('0'))
         self.fields['code'].required = False
         self.fields['category'].empty_label = 'Todas as categorias'
         for campo in ('starts_at', 'ends_at'):
@@ -61,8 +62,8 @@ class CouponForm(forms.ModelForm):
         if seller is None:
             self.fields['first_purchase_only'].help_text = 'Só pode ser usado por quem nunca comprou na MegaGame'
             self.fields['value'].help_text += (
-                f'. Cupons MegaGame são custeados pela comissão da plataforma ({self.commission_rate.normalize():f}%), '
-                'então o desconto em cada pedido nunca a ultrapassa.'
+                f'. Cupons MegaGame são custeados pela margem disponível da plataforma ({self.subsidy_rate.normalize():f}%, '
+                'a comissão menos a margem mínima), então o desconto em cada pedido nunca a ultrapassa.'
             )
         else:
             self.fields['first_purchase_only'].help_text = 'Só pode ser usado por quem nunca comprou na sua loja'
@@ -97,14 +98,14 @@ class CouponForm(forms.ModelForm):
         if kind == 'PERCENT':
             if value > 100:
                 self.add_error('value', 'O desconto percentual não pode passar de 100%')
-            elif self.seller is None and value > self.commission_rate:
-                self.add_error('value', f'Cupons MegaGame podem dar no máximo {self.commission_rate.normalize():f}% de desconto, a taxa de comissão atual')
+            elif self.seller is None and value > self.subsidy_rate:
+                self.add_error('value', f'Cupons MegaGame podem dar no máximo {self.subsidy_rate.normalize():f}% de desconto, a margem disponível atual')
         elif self.seller is None:
-            minimo_necessario = (value * Decimal('100') / self.commission_rate).quantize(Decimal('0.01'), rounding=ROUND_UP) if self.commission_rate else None
+            minimo_necessario = (value * Decimal('100') / self.subsidy_rate).quantize(Decimal('0.01'), rounding=ROUND_UP) if self.subsidy_rate else None
             if minimo_necessario is None:
-                self.add_error('value', 'Com a comissão zerada, a plataforma não tem margem para custear cupons')
+                self.add_error('value', 'Sem margem disponível entre a comissão e a margem mínima, a plataforma não pode custear cupons')
             elif minimo < minimo_necessario:
-                self.add_error('min_order_value', f'Para dar R$ {brl(value)} de desconto, o valor mínimo da compra precisa ser de pelo menos R$ {brl(minimo_necessario)} (o desconto é custeado pela comissão de {self.commission_rate.normalize():f}%)')
+                self.add_error('min_order_value', f'Para dar R$ {brl(value)} de desconto, o valor mínimo da compra precisa ser de pelo menos R$ {brl(minimo_necessario)} (o desconto é custeado pela margem disponível de {self.subsidy_rate.normalize():f}%)')
         elif value >= minimo:
             self.add_error('min_order_value', 'Em cupons de valor fixo, o valor mínimo da compra precisa ser maior que o desconto')
 

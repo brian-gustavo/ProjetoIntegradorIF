@@ -1,6 +1,6 @@
 <div data-passo data-alvo=".page-sub" data-titulo="{% if coupon %}Editar cupom{% else %}Novo cupom{% endif %}">
     {% if is_platform %}
-        <p>Cupons MegaGame valem em todas as lojas e são custeados pela comissão da plataforma, então o desconto em cada pedido nunca ultrapassa a comissão.</p>
+        <p>Cupons MegaGame valem em todas as lojas e são custeados pela comissão da plataforma, então o desconto em cada pedido nunca ultrapassa a margem disponível, que é a comissão menos a margem mínima da plataforma.</p>
     {% else %}
         <p>Cupons da loja valem apenas nos seus anúncios, e o desconto sai do valor das suas vendas.</p>
     {% endif %}

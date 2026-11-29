@@ -2,10 +2,10 @@ from decimal import Decimal, ROUND_DOWN
 from django.db.models import Count, Exists, OuterRef, Q, Sum
 from django.utils import timezone
 
-from catalog.templatetags.catalog_extras import brl
-from orders.models import Order, PlatformConfig
-from rewards.services import checkout_preview
 from .models import Coupon, CouponRedemption, SavedCoupon
+from catalog.templatetags.catalog_extras import brl
+from orders.models import Order, PlatformConfig, subsidy_budget
+from rewards.services import checkout_preview
 
 AUTO = 'auto'
 CENT = Decimal('0.01')
@@ -179,6 +179,7 @@ def build_quote(user, items, escolhas=None, pickups=None):
         pedido = Order(
             buyer=user, product=item.product, variant=item.variant, quantity=item.quantity,
             total_price=item.subtotal, pickup=pickups.get(item.pk, False) and item.product.accepts_pickup,
+            commission_rate=config.commission_rate,
         )
         pedido.cart_item = item
         pedidos.append(pedido)
@@ -194,7 +195,7 @@ def build_quote(user, items, escolhas=None, pickups=None):
 
     valor_cheio = lambda p: p.total_price
     valor_venda = lambda p: p.sale_amount
-    teto_plataforma = lambda p: _floor(p.sale_amount * config.commission_rate / Decimal('100'))
+    teto_plataforma = lambda p: subsidy_budget(p, config)
 
     for seller_id, loja in lojas.items():
         opcoes = [

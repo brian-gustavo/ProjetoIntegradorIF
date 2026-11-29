@@ -2774,6 +2774,10 @@ a.product-card:hover {
     color: var(--text-2);
 }
 
+.coins-earn[hidden] {
+    display: none;
+}
+
 .wallet-grid {
     display: grid;
     grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);

@@ -1,7 +1,6 @@
 import random, zlib
 from datetime import timedelta
 from decimal import Decimal, ROUND_DOWN
-from pathlib import Path
 from django.conf import settings
 from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import User
@@ -9,6 +8,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
+from pathlib import Path
 
 from accounts.models import SellerReview
 from auctions.models import Auction, AuctionWatch, Bid
@@ -18,7 +18,7 @@ from auctions.services import (
 )
 from catalog.models import Category, Product, ProductImage, ProductVariant, ProductReview
 from coupons.models import Coupon, CouponRedemption
-from orders.models import Order, Cart, CartItem, PlatformConfig, Commission, Dispute, DisputeMessage, ReturnRequest, commission_for, generate_tracking_code
+from orders.models import Order, Cart, CartItem, PlatformConfig, Commission, Dispute, DisputeMessage, ReturnRequest, commission_for, generate_tracking_code, subsidy_budget
 from trades.models import OWNER, PROPOSER, TradeEvent, TradeProposal
 from trades.services import (
     accept as accept_trade, counter as counter_trade, decline as decline_trade, expire_trades, propose as propose_trade,
@@ -522,7 +522,7 @@ class Command(BaseCommand):
             and (coupon.usage_limit is None or self._coupon_counts.get(coupon.pk, 0) < coupon.usage_limit)
         )
 
-    def _maybe_use_coupons(self, order, created_at, commission_rate):
+    def _maybe_use_coupons(self, order, created_at, config):
         if random.random() >= COUPON_USE_CHANCE:
             return
 
@@ -540,8 +540,7 @@ class Command(BaseCommand):
         da_plataforma = [c for c in self._coupons if c.is_platform and self._coupon_fits(c, order.product, base, created_at)]
         if da_plataforma and random.random() < 0.6:
             coupon = random.choice(da_plataforma)
-            teto = (base * commission_rate / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_DOWN)
-            order.platform_coupon_discount = min(coupon.discount_for(base), teto)
+            order.platform_coupon_discount = min(coupon.discount_for(base), subsidy_budget(order, config))
             self._coupon_uses.append((order, coupon, 'platform_coupon', created_at))
             self._coupon_counts[coupon.pk] = self._coupon_counts.get(coupon.pk, 0) + 1
 
@@ -687,8 +686,9 @@ class Command(BaseCommand):
                 status=status,
                 pickup=pickup,
                 tracking_code=generate_tracking_code() if has_tracking else '',
+                commission_rate=commission_rate,
             )
-            self._maybe_use_coupons(order, created_at, commission_rate)
+            self._maybe_use_coupons(order, created_at, config)
 
             if status in STOCK_DECREMENTED_STATUSES:
                 variant.quantity = max(variant.quantity - quantity, 0)
@@ -714,7 +714,7 @@ class Command(BaseCommand):
         commissions = []
         for order, _, _, delivered_at in drafts:
             if order.status in HAS_COMMISSION_STATUSES:
-                commission = Commission(order=order, **commission_for(order, commission_rate))
+                commission = Commission(order=order, **commission_for(order))
                 commissions.append((commission, delivered_at))
         Commission.objects.bulk_create([c for c, _ in commissions], batch_size=500)
         for commission, delivered_at in commissions:
@@ -1048,8 +1048,7 @@ class Command(BaseCommand):
 
         if status != 'COMPLETED':
             return
-        taxa = PlatformConfig.get_commission_rate()
-        comissoes = [Commission(order=p, **commission_for(p, taxa)) for p in pedidos if p.total_price]
+        comissoes = [Commission(order=p, **commission_for(p)) for p in pedidos if p.total_price]
         Commission.objects.bulk_create(comissoes)
         for comissao in comissoes:
             comissao.created_at = fechada + timedelta(days=8)

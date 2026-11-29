@@ -135,7 +135,9 @@
                     <input type="checkbox" name="use_coins" value="1" id="use-coins"{% if use_coins %} checked{% endif %}
                            data-total-com="R$ {{ moedas.total_com_moedas|brl }}" data-total-sem="R$ {{ quote.total|brl }}"
                            data-economia-com="{% if quote.economia_com_moedas %}Você está economizando R$ {{ quote.economia_com_moedas|brl }}{% endif %}"
-                           data-economia-sem="{% if quote.desconto_cupons %}Você está economizando R$ {{ quote.desconto_cupons|brl }}{% endif %}">
+                           data-economia-sem="{% if quote.desconto_cupons %}Você está economizando R$ {{ quote.desconto_cupons|brl }}{% endif %}"
+                           data-cashback-com="{% if moedas.cashback_com_moedas %}{{ moedas.cashback_com_moedas|coins }}{% endif %}"
+                           data-cashback-sem="{% if moedas.cashback_previsto %}{{ moedas.cashback_previsto|coins }}{% endif %}">
                     {% include 'rewards/_coin_icon.html' with size=22 %}
                     <span>
                         Usar <strong>{{ moedas.usaveis|coins }} MegaCoins</strong>
@@ -149,7 +151,7 @@
             </div>
             <p class="savings" data-savings>{% if moedas.usaveis and use_coins %}{% if quote.economia_com_moedas %}Você está economizando R$ {{ quote.economia_com_moedas|brl }}{% endif %}{% elif quote.desconto_cupons %}Você está economizando R$ {{ quote.desconto_cupons|brl }}{% endif %}</p>
             {% if moedas.cashback_previsto %}
-                <p class="coins-earn">{% include 'rewards/_coin_icon.html' with size=16 %}<span>Você ganha até <strong>{{ moedas.cashback_previsto|coins }} MegaCoins</strong> com esta compra</span></p>
+                <p class="coins-earn" data-cashback{% if moedas.usaveis and use_coins and not moedas.cashback_com_moedas %} hidden{% endif %}>{% include 'rewards/_coin_icon.html' with size=16 %}<span>Você ganha até <strong><span data-cashback-valor>{% if moedas.usaveis and use_coins %}{{ moedas.cashback_com_moedas|coins }}{% else %}{{ moedas.cashback_previsto|coins }}{% endif %}</span> MegaCoins</strong> com esta compra</span></p>
             {% endif %}
             <button type="button" class="btn btn-primary btn-lg btn-block"
                     onclick="document.getElementById('confirm-dialog').showModal()">
@@ -205,6 +207,12 @@
             checkoutForm.querySelectorAll('[data-total]').forEach(el => el.textContent = total);
             checkoutForm.querySelector('[data-savings]').textContent = usar ? e.target.dataset.economiaCom : e.target.dataset.economiaSem;
             checkoutForm.querySelector('[data-coins-row]').hidden = !usar;
+            const cashback = checkoutForm.querySelector('[data-cashback]');
+            if (cashback) {
+                const valor = usar ? e.target.dataset.cashbackCom : e.target.dataset.cashbackSem;
+                cashback.hidden = !valor;
+                if (valor) cashback.querySelector('[data-cashback-valor]').textContent = valor;
+            }
         }
     });
 

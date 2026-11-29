@@ -99,27 +99,27 @@ class PlatformCouponTests(CouponTestCase):
         self.coupon('MEGA10')
         quote = self.quote(self.game, self.console)
         descontos = sorted(p.platform_coupon_discount for p in quote['pedidos'])
-        self.assertEqual(descontos, [Decimal('10.00'), Decimal('20.00')])
+        self.assertEqual(descontos, [Decimal('8.00'), Decimal('16.00')])
 
     def test_platform_coupon_uses_price_after_store_coupon(self):
         self.coupon('LOJA50', self.seller, kind='FIXED', value=Decimal('50'), min_order_value=Decimal('100'))
         self.coupon('MEGA10')
         quote = self.quote(self.game)
         self.assertEqual(quote['desconto_lojas'], Decimal('50.00'))
-        self.assertEqual(quote['desconto_plataforma'], Decimal('15.00'))
-        self.assertEqual(quote['total'], Decimal('135.00'))
+        self.assertEqual(quote['desconto_plataforma'], Decimal('12.00'))
+        self.assertEqual(quote['total'], Decimal('138.00'))
 
     def test_platform_coupon_never_exceeds_commission(self):
         self.coupon('MEGA30', value=Decimal('30'))
         opcao = self.option(self.quote(self.game), 'MEGA30')
-        self.assertEqual(opcao['desconto'], Decimal('20.00'))
+        self.assertEqual(opcao['desconto'], Decimal('16.00'))
         self.assertTrue(opcao['limitado'])
 
     def test_coins_only_use_commission_left_by_coupon(self):
         CoinTransaction.objects.create(user=self.buyer, kind='ADJUST', amount=5000, description='Teste')
         self.coupon('MEGA5', value=Decimal('5'))
         quote = self.quote(self.game)
-        self.assertEqual(quote['moedas']['usaveis'], 1000)
+        self.assertEqual(quote['moedas']['usaveis'], 600)
 
         self.coupon('MEGA10', value=Decimal('10'))
         self.assertEqual(self.quote(self.game)['moedas']['usaveis'], 0)
@@ -132,7 +132,7 @@ class EligibilityTests(CouponTestCase):
         coupon, erro = redeem_code(self.buyer, ' segredo ')
         self.assertIsNone(erro)
         self.assertEqual(coupon.code, 'SEGREDO')
-        self.assertEqual(self.quote(self.game)['desconto_plataforma'], Decimal('20.00'))
+        self.assertEqual(self.quote(self.game)['desconto_plataforma'], Decimal('16.00'))
 
     def test_unknown_code(self):
         coupon, erro = redeem_code(self.buyer, 'NAOEXISTE')
@@ -141,7 +141,7 @@ class EligibilityTests(CouponTestCase):
 
     def test_first_purchase_only(self):
         self.coupon('BEMVINDO', first_purchase_only=True)
-        self.assertEqual(self.quote(self.game)['desconto_plataforma'], Decimal('20.00'))
+        self.assertEqual(self.quote(self.game)['desconto_plataforma'], Decimal('16.00'))
 
         Order.objects.create(buyer=self.buyer, product=self.console.product, variant=self.console, total_price=Decimal('100'), status='COMPLETED')
         self.assertEqual(self.option(self.quote(self.game), 'BEMVINDO')['motivo'], 'Exclusivo para a primeira compra na MegaGame')
@@ -165,7 +165,7 @@ class EligibilityTests(CouponTestCase):
 
         pedido.status = 'CANCELLED'
         pedido.save()
-        self.assertEqual(self.quote(self.game, user=outro)['desconto_plataforma'], Decimal('20.00'))
+        self.assertEqual(self.quote(self.game, user=outro)['desconto_plataforma'], Decimal('16.00'))
 
 class CheckoutTests(CouponTestCase):
     def test_checkout_saves_discounts_and_redemptions(self):
@@ -217,8 +217,8 @@ class CheckoutTests(CouponTestCase):
         self.coupon('MEGA5', value=Decimal('5'))
         pedido = self.checkout(self.game, data={'use_coins': '1'})[0]
         self.assertEqual(pedido.platform_coupon_discount, Decimal('10.00'))
-        self.assertEqual(pedido.coins_discount, Decimal('10.00'))
-        self.assertEqual(balance(self.buyer), 4000)
+        self.assertEqual(pedido.coins_discount, Decimal('6.00'))
+        self.assertEqual(balance(self.buyer), 4400)
 
     def test_code_from_store_outside_cart_is_saved(self):
         self.coupon('LOJA2', self.other_seller, is_public=False)
@@ -231,21 +231,21 @@ class CheckoutTests(CouponTestCase):
 
 class CouponFormTests(CouponTestCase):
     def form(self, seller=None, **dados):
-        base = {'kind': 'PERCENT', 'value': '10', 'min_order_value': '0', 'per_user_limit': '1',
+        base = {'kind': 'PERCENT', 'value': '5', 'min_order_value': '0', 'per_user_limit': '1',
                 'starts_at': timezone.localtime().strftime('%Y-%m-%dT%H:%M'), 'is_public': 'on'}
         base.update(dados)
         return CouponForm(base, seller=seller)
 
     def test_platform_percent_cannot_exceed_commission(self):
-        self.assertFalse(self.form(value='15').is_valid())
-        self.assertTrue(self.form(value='10').is_valid())
+        self.assertFalse(self.form(value='10').is_valid())
+        self.assertTrue(self.form(value='8').is_valid())
         self.assertTrue(self.form(seller=self.seller, value='15').is_valid())
 
     def test_platform_fixed_requires_minimum_order(self):
         form = self.form(kind='FIXED', value='20', min_order_value='150')
         self.assertFalse(form.is_valid())
-        self.assertIn('R$ 200,00', form.errors['min_order_value'][0])
-        self.assertTrue(self.form(kind='FIXED', value='20', min_order_value='200').is_valid())
+        self.assertIn('R$ 250,00', form.errors['min_order_value'][0])
+        self.assertTrue(self.form(kind='FIXED', value='20', min_order_value='250').is_valid())
 
     def test_code_is_generated_and_normalized(self):
         form = self.form(seller=self.seller)
@@ -315,7 +315,7 @@ class ManagementTests(CouponTestCase):
         self.assertFalse(Coupon.objects.exists())
 
     def test_create_coupon_sets_owner(self):
-        dados = {'kind': 'PERCENT', 'value': '10', 'min_order_value': '0', 'per_user_limit': '1',
+        dados = {'kind': 'PERCENT', 'value': '5', 'min_order_value': '0', 'per_user_limit': '1',
                  'starts_at': timezone.localtime().strftime('%Y-%m-%dT%H:%M'), 'is_public': 'on'}
         self.client.force_login(self.seller)
         self.client.post(reverse('create_coupon'), {**dados, 'code': 'MINHA10'})
@@ -428,7 +428,7 @@ class CouponServiceTests(CouponTestCase):
         self.assertIsNone(erro)
         self.assertEqual(self.quote(self.game)['plataforma']['opcoes'], [])
         Coupon.objects.filter(pk=cupom.pk).update(starts_at=timezone.now() - timedelta(minutes=1))
-        self.assertEqual(self.quote(self.game)['desconto_plataforma'], Decimal('20.00'))
+        self.assertEqual(self.quote(self.game)['desconto_plataforma'], Decimal('16.00'))
 
     def test_manual_choice_overrides_best(self):
         self.coupon('LOJA10', self.seller)
@@ -443,7 +443,7 @@ class CouponServiceTests(CouponTestCase):
 
 class CouponFormRuleTests(CouponTestCase):
     def form(self, seller=None, instance=None, **dados):
-        base = {'kind': 'PERCENT', 'value': '10', 'min_order_value': '0', 'per_user_limit': '1',
+        base = {'kind': 'PERCENT', 'value': '5', 'min_order_value': '0', 'per_user_limit': '1',
                 'starts_at': timezone.localtime().strftime('%Y-%m-%dT%H:%M'), 'is_public': 'on'}
         base.update(dados)
         return CouponForm(base, seller=seller, instance=instance)

@@ -4,8 +4,8 @@ from django.db import transaction
 from django.db.models import F, Q, Sum
 from django.utils import timezone
 
-from orders.models import Order, PlatformConfig
 from .models import CoinTransaction
+from orders.models import Order, PlatformConfig, subsidy_budget
 
 COIN_VALUE = Decimal('0.01')
 CHECKIN_REWARDS = [5, 5, 10, 10, 15, 15, 50]
@@ -60,15 +60,29 @@ def level_info(user):
 def cashback_for(valor_pago, config, multiplicador):
     return _to_coins(valor_pago * config.coins_cashback_rate / Decimal('100') * multiplicador)
 
+def order_cashback(order, config, multiplicador):
+    restante = subsidy_budget(order, config) - order.platform_discount
+    return max(0, min(cashback_for(order.amount_paid, config, multiplicador), _to_coins(max(restante, Decimal('0')))))
+
 def redeem_rate(config):
-    return min(config.coins_max_redeem_rate, config.commission_rate)
+    return max(min(config.coins_max_redeem_rate, config.commission_rate - config.min_margin_rate), Decimal('0'))
 
 def redeemable_cap(valor, config):
     return _to_coins(valor * redeem_rate(config) / Decimal('100'))
 
 def coin_cap(order, config):
-    comissao = (order.sale_amount * config.commission_rate / Decimal('100')).quantize(Decimal('0.01'))
-    return max(0, min(redeemable_cap(order.sale_amount, config), _to_coins(comissao - order.platform_coupon_discount)))
+    restante = subsidy_budget(order, config) - order.platform_coupon_discount
+    return max(0, min(redeemable_cap(order.sale_amount, config), _to_coins(max(restante, Decimal('0')))))
+
+def _distribute_coins(orders, config, disponivel):
+    distribuicao = []
+    for order in orders:
+        coins = min(disponivel, coin_cap(order, config))
+        if coins <= 0:
+            continue
+        distribuicao.append((order, coins))
+        disponivel -= coins
+    return distribuicao
 
 def _cashback_pending_orders(user, config, agora):
     fim_devolucao = agora - timedelta(days=config.return_window_days)
@@ -94,7 +108,7 @@ def sync_wallet(user):
             order=order, kind='PURCHASE',
             defaults={
                 'user': user,
-                'amount': cashback_for(order.amount_paid, config, multiplicador),
+                'amount': order_cashback(order, config, multiplicador),
                 'description': f'Cashback · {order.product.title}',
             },
         )
@@ -113,7 +127,7 @@ def expected_cashback(user):
     config = PlatformConfig.load()
     multiplicador = level_info(user)['atual']['multiplicador']
     pedidos = Order.objects.filter(buyer=user, status__in=EXPECTED_CASHBACK_STATUSES).exclude(coin_transactions__kind='PURCHASE')
-    return sum(cashback_for(o.amount_paid, config, multiplicador) for o in pedidos)
+    return sum(order_cashback(o, config, multiplicador) for o in pedidos)
 
 def annotate_orders(user, orders):
     config = PlatformConfig.load()
@@ -125,32 +139,39 @@ def annotate_orders(user, orders):
         order.coins_earned = creditados.get(order.pk)
         order.coins_expected = None
         if order.coins_earned is None and order.status in EXPECTED_CASHBACK_STATUSES:
-            order.coins_expected = cashback_for(order.amount_paid, config, multiplicador)
+            order.coins_expected = order_cashback(order, config, multiplicador)
 
 def checkout_preview(user, orders):
     config = PlatformConfig.load()
     total = sum((o.amount_paid for o in orders), Decimal('0'))
     saldo = balance(user)
-    usaveis = min(saldo, sum(coin_cap(o, config) for o in orders))
+    distribuicao = _distribute_coins(orders, config, saldo)
+    usaveis = sum(coins for _, coins in distribuicao)
     desconto = coins_to_brl(usaveis)
     multiplicador = level_info(user)['atual']['multiplicador']
+
+    cashback_previsto = sum(order_cashback(o, config, multiplicador) for o in orders)
+    originais = [(o, o.coins_used, o.coins_discount) for o, _ in distribuicao]
+    for order, coins in distribuicao:
+        order.coins_used, order.coins_discount = coins, coins_to_brl(coins)
+    cashback_com_moedas = sum(order_cashback(o, config, multiplicador) for o in orders)
+    for order, coins_used, coins_discount in originais:
+        order.coins_used, order.coins_discount = coins_used, coins_discount
+
     return {
         'saldo': saldo,
         'usaveis': usaveis,
         'desconto': desconto,
         'total_com_moedas': total - desconto,
-        'cashback_previsto': cashback_for(total, config, multiplicador),
+        'cashback_previsto': cashback_previsto,
+        'cashback_com_moedas': cashback_com_moedas,
         'taxa_resgate': redeem_rate(config),
     }
 
 def apply_redemption(user, orders):
     config = PlatformConfig.load()
     with transaction.atomic():
-        disponivel = balance(user)
-        for order in orders:
-            coins = min(disponivel, coin_cap(order, config))
-            if coins <= 0:
-                continue
+        for order, coins in _distribute_coins(orders, config, balance(user)):
             order.coins_used = coins
             order.coins_discount = coins_to_brl(coins)
             order.save(update_fields=['coins_used', 'coins_discount'])
@@ -158,7 +179,6 @@ def apply_redemption(user, orders):
                 user=user, order=order, kind='REDEEM', amount=-coins,
                 description=f'Desconto · {order.product.title}',
             )
-            disponivel -= coins
 
 def _checkin_dates(user):
     referencias = CoinTransaction.objects.filter(

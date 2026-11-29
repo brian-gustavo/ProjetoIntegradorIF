@@ -1,6 +1,7 @@
 import calendar, random, string
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_UP
+from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
 
@@ -48,6 +49,7 @@ class Order(models.Model):
     trade = models.ForeignKey('trades.TradeProposal', null=True, blank=True, on_delete=models.SET_NULL, related_name='orders', verbose_name="Troca")
     trade_fee = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'), verbose_name="Taxa da troca")
     trade_paid = models.BooleanField(default=False, verbose_name="Parte da troca paga")
+    commission_rate = models.DecimalField(max_digits=5, decimal_places=2, verbose_name="Taxa de comissão aplicada (%)")
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="Criado em")
     updated_at = models.DateTimeField(auto_now=True, verbose_name="Atualizado em")
 
@@ -57,6 +59,11 @@ class Order(models.Model):
 
     def __str__(self):
         return f"Pedido #{self.pk} — {self.product.title} ({self.variant.name})"
+
+    def save(self, *args, **kwargs):
+        if self.commission_rate is None:
+            self.commission_rate = PlatformConfig.get_commission_rate()
+        super().save(*args, **kwargs)
 
     @property
     def sale_amount(self):
@@ -187,7 +194,7 @@ class PlatformConfig(models.Model):
         decimal_places=2,
         default=Decimal('1.00'),
         validators=[MinValueValidator(0), MaxValueValidator(20)],
-        help_text="Percentual do valor pago devolvido em MegaCoins (100 moedas = R$ 1,00), antes do multiplicador de nível do comprador",
+        help_text="Percentual do valor pago devolvido em MegaCoins (100 moedas = R$ 1,00), antes do multiplicador de nível do comprador; limitado ao orçamento do pedido que sobrar após cupons MegaGame e MegaCoins",
         verbose_name="Cashback em MegaCoins (%)"
     )
     coins_max_redeem_rate = models.DecimalField(
@@ -195,8 +202,16 @@ class PlatformConfig(models.Model):
         decimal_places=2,
         default=Decimal('10.00'),
         validators=[MinValueValidator(0), MaxValueValidator(100)],
-        help_text="Desconto máximo por pedido; nunca ultrapassa a taxa de comissão, já que o desconto é custeado pela plataforma e o vendedor recebe o valor integral",
+        help_text="Desconto máximo por pedido; nunca ultrapassa a comissão menos a margem mínima, já que o desconto é custeado pela plataforma e o vendedor recebe o valor integral",
         verbose_name="Limite de uso de MegaCoins por pedido (%)"
+    )
+    min_margin_rate = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal('2.00'),
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        help_text="Parte da comissão de cada venda que a plataforma sempre retém; o restante é o orçamento para cupons MegaGame, MegaCoins e cashback, nessa ordem",
+        verbose_name="Margem mínima por venda (%)"
     )
     coins_review_reward = models.PositiveIntegerField(
         default=20,
@@ -242,6 +257,11 @@ class PlatformConfig(models.Model):
     def load(cls):
         return cls.objects.first() or cls.objects.create()
 
+    def clean(self):
+        super().clean()
+        if self.min_margin_rate is not None and self.commission_rate is not None and self.min_margin_rate > self.commission_rate:
+            raise ValidationError({'min_margin_rate': 'A margem mínima não pode ser maior que a taxa de comissão'})
+
     def dispute_reason_list(self):
         return [linha.strip() for linha in self.dispute_reasons.splitlines() if linha.strip()]
 
@@ -253,7 +273,8 @@ class PlatformConfig(models.Model):
         config = cls.objects.first()
         return config.commission_rate if config else Decimal('10.00')
 
-def commission_for(order, rate):
+def commission_for(order):
+    rate = order.commission_rate
     gross = order.sale_amount
     commission_amount = (gross * rate / Decimal('100')).quantize(Decimal('0.01'))
     return {
@@ -262,6 +283,10 @@ def commission_for(order, rate):
         'commission_amount': commission_amount,
         'net_amount': gross - commission_amount,
     }
+
+def subsidy_budget(order, config):
+    margem = (order.sale_amount * config.min_margin_rate / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_UP)
+    return max(commission_for(order)['commission_amount'] - margem, Decimal('0'))
 
 class Commission(models.Model):
     order = models.OneToOneField(Order, on_delete=models.CASCADE, related_name='commission', verbose_name="Pedido")
